@@ -89,7 +89,10 @@ func _process(dt: float) -> void:
 	_frame_info.charge = game.charge
 	_frame_info.spinner_angle = game.sim.spinner_angle
 	_frame_info.lamps = game.lamps
-	_frame_info.ball_save = game.save_left > 0
+	_frame_info.ball_save = game.ball_save_lit()
+	_frame_info.save_left = game.save_left
+	_frame_info.rollover_mask = game.rollover_mask
+	_frame_info.bonus_multiplier = game.bonus_multiplier
 	_frame_info.multiball = game.multiball
 	view.sync(game.sim, _frame_info, dt if not game.paused else 0.0)
 	if shake_time > 0.0:
@@ -112,6 +115,8 @@ func _process(dt: float) -> void:
 	hud.refresh()
 
 func _shake(direction: Vector2) -> void:
+	if shake.length() * shake_time > direction.length() * 0.16:
+		return
 	shake = direction
 	shake_time = 0.16
 
@@ -239,6 +244,7 @@ func _update_buttons() -> void:
 			down[i] = next[i]
 			if down[i]:
 				pulse[i] = 0.032
+				game.flip_lane(-1 if i == 0 else 1)
 			if game.state in ["ready","live"]:
 				audio.play_event("flip_up" if down[i] else "flip_down",1.0,-0.75 if i == 0 else 0.75)
 

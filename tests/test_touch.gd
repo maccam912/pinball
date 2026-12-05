@@ -15,10 +15,13 @@ func _check_input() -> void:
 	var hud = cabinet.hud
 	var h: float = hud._height()
 	_tap(1,Vector2(100,h-32))
+	_check(cabinet.game.state == "attract","Only the lit backglass start control should accept the quarter.")
+	_tap(1,Vector2(117,82))
 	_check(cabinet.game.state == "ready","Quarter starts ball one.")
 	hud.coach_age = 2.5
 	_check(hud._coach_alpha() > 0.9 and hud.learned_sides == 0,"A first game should gently teach both flippers after a short delay.")
-	_down(3,Vector2(160,h-35))
+	_check(hud.hit_test(hud._origin()+Vector2(160,h-35)*hud._unit()) == "left","The left side remains a flipper during a serve.")
+	_down(3,Vector2(499,h-27))
 	cabinet.game.advance(0.05,false,false)
 	_up(3)
 	_check(cabinet.game.state == "live","Touch plunger fires on release.")

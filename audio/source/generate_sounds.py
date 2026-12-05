@@ -101,12 +101,33 @@ def hardware():
     sample.impact(0., .26, 245, .017)
     sample.ring(0, [(520, .5, .7), (1513, .6, .4), (2490, .25, .3)], .025)
     sample.export('flipper')
-    sample = Sample(.22, 202)
-    sample.impact(0, .9, 135, .045)
-    sample.ring(.002, [(287, .6, 1), (622, .24, .7), (1470, .28, .3)], .052, sweep=.72)
-    sample.noise(.008, 1.1, .018, 220, 3000)
-    sample.impact(.048, .2, 188, .02)
+    # Coil, steel skirt, and a delayed wood knock read as separate transients on a phone.
+    sample = Sample(.21, 202)
+    sample.noise(0, 1.5, .005, 1250, 7400)
+    sample.impact(.002, .96, 172, .037)
+    sample.ring(.005, [(325, .74, 1), (693, .4, .7), (1530, .22, .33)], .043, sweep=.42)
+    sample.impact(.016, .78, 118, .046)
+    sample.impact(.044, .26, 261, .012)
     sample.export('bumper')
+    sample = Sample(.19, 225)
+    sample.noise(0, .7, .003, 1400, 6400)
+    sample.impact(.004, .32, 610, .008)
+    sample.strike(.009, 1120, .47, .054)
+    sample.export('rollover')
+    sample = Sample(.085, 226)
+    sample.impact(0, .65, 510, .009)
+    sample.noise(.003, .53, .006, 1700, 5100)
+    sample.export('match_tick')
+    sample = Sample(.16, 227)
+    sample.impact(0, .78, 195, .026)
+    sample.impact(.022, .32, 630, .014)
+    sample.export('match_stop')
+    sample = Sample(.3, 228)
+    sample.ring(0, [(1463, .46, 1), (3335, .30, .65)], .038)
+    sample.impact(.002, .74, 245, .026)
+    sample.impact(.027, .86, 153, .036)
+    sample.ring(.029, [(448, .55, 1), (952, .29, .62)], .061, sweep=.39)
+    sample.export('buffer')
     sample = Sample(.15, 203)
     sample.impact(0, .55, 305, .026)
     sample.ring(.002, [(386, .9, 1), (771, .3, .8)], .028, sweep=1.2)
@@ -182,6 +203,7 @@ def signals():
         'lock': [(0, 494, .55), (.105, 587, .7)],
         'match': [(0, 494, .62), (.105, 587, .64), (.235, 740, .65), (.415, 587, .5)],
         'jackpot': [(0, 587, .62), (.105, 740, .54), (.218, 988, .65), (.37, 1175, .65)],
+        'switch_bank': [(0, 659, .52), (.075, 831, .58), (.165, 1109, .64)],
     }
     for index, (name, notes) in enumerate(motifs.items()):
         sample = Sample(notes[-1][0] + .64, 300 + index)

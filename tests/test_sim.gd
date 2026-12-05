@@ -9,6 +9,10 @@ var failures := 0
 
 func _initialize() -> void:
 	_plunger()
+	_rollover_switches()
+	_bumper_coil()
+	_pop_nest_entries()
+	_buffer_switch()
 	_cradle_and_release()
 	_ramp_and_jump()
 	_multiball()
@@ -27,6 +31,8 @@ func _expect(condition: bool, description: String) -> void:
 func _plunger() -> void:
 	var sim := Sim.new()
 	var ball := sim.spawn_plunger()
+	var switches := []
+	sim.hit.connect(func(kind: String, _id: int, _power: float) -> void: switches.append(kind))
 	sim.spawn_plunger()
 	_expect(sim.balls.size() == 1, "The shooter must only serve one waiting ball.")
 	sim.nudge(Vector2.LEFT)
@@ -36,11 +42,95 @@ func _plunger() -> void:
 	for tick in 750:
 		sim.advance(STEP, false, false)
 	_expect(ball.state == "plunger" and ball.pos == Layout.PLUNGER_POS, "A weak plunge must settle for a second pull.")
+	_expect(not switches.has("shooter_exit"), "A short plunge must leave the save switch open.")
 	sim.launch(1.0)
 	for tick in 300:
 		sim.advance(STEP, false, false)
 	_expect(ball.pos.x < 200 and ball.state == "free", "A full plunge should enter the left orbit.")
+	_expect(switches.count("shooter_exit") == 1, "A full plunge must close the shooter exit switch exactly once.")
 	_expect(ball.trail.size() == Sim.TRAIL_LENGTH, "The ball trail must remain bounded during play.")
+
+
+func _rollover_switches() -> void:
+	for lane in Layout.rollovers():
+		for direction in [-1.0, 1.0]:
+			var sim := Sim.new()
+			var ball := sim.spawn_multiball()
+			ball.pos = lane.pos - Vector2(0, 12 * direction)
+			ball.vel = Vector2(0, 340 * direction)
+			var switches := []
+			sim.hit.connect(func(kind: String, id: int, _power: float) -> void:
+				if kind == "rollover":
+					switches.append(id)
+			)
+			for tick in 20:
+				sim.advance(STEP, false, false)
+			_expect(switches == [lane.id], "Crossing lane %d must trip only its own switch once in either direction." % lane.id)
+			_expect(ball.vel.y * direction > 200, "A rollover should allow the ball to pass through.")
+
+
+func _bumper_coil() -> void:
+	var sim := Sim.new()
+	var cap: Dictionary = Layout.bumpers()[2]
+	var ball := sim.spawn_multiball()
+	ball.pos = cap.pos + Vector2.DOWN * (cap.r + Layout.BALL_RADIUS + 1)
+	ball.vel = Vector2(0,-200)
+	sim.advance(3.0 * STEP, false, false)
+	_expect(ball.vel.y > 735.0, "A grazing-speed pop entry should receive a decisive coil kick.")
+
+
+func _pop_nest_entries() -> void:
+	var longest_count := 0
+	var longest_rally := 0.0
+	for lane in Layout.rollovers():
+		for angle in [-0.20, -0.12, -0.06, 0.0, 0.06, 0.12, 0.20]:
+			for speed in [720.0, 800.0, 900.0, 980.0]:
+				var sim := Sim.new()
+				var ball := sim.spawn_multiball()
+				ball.pos = lane.pos + Vector2.DOWN * 22.0
+				ball.vel = Vector2.UP.rotated(angle) * speed
+				var pop_times: Array[float] = []
+				# Keep the clock separate from the signal owner to avoid a reference cycle.
+				var clock := [0.0]
+				sim.hit.connect(func(kind: String, _id: int, _power: float) -> void:
+					if kind == "bumper":
+						pop_times.append(clock[0])
+				)
+				for tick in 240 * 12:
+					clock[0] = sim.time
+					sim.advance(STEP, false, false)
+					if tick > 40 and ball.pos.y > 390:
+						break
+				_expect(ball.pos.y > 390, "Each nest entry should roll back out of the upper third without intervention.")
+				longest_count = maxi(longest_count, pop_times.size())
+				if pop_times.size() > 1:
+					longest_rally = maxf(longest_rally, pop_times[-1] - pop_times[0])
+	_expect(longest_count >= 8 and longest_rally >= 1.5, "The physical bumper nest must allow a sustained pop rally from an approach lane.")
+
+
+func _buffer_switch() -> void:
+	var sim := Sim.new()
+	var track := Layout.buffer()
+	var ball := sim.spawn_multiball()
+	var strikes := []
+	sim.hit.connect(func(kind: String, _id: int, _strength: float) -> void:
+		if kind == "buffer_hit" or kind == "buffer":
+			strikes.append(kind)
+	)
+	var switches := 0
+	for speed in [170.0, 850.0, 850.0]:
+		ball.pos = track.home - track.axis * 24.0
+		ball.vel = track.axis * speed
+		var furthest := 0.0
+		for tick in 200:
+			sim.advance(STEP, false, false)
+			furthest = maxf(furthest, sim.buffer_offset)
+		_expect(furthest > 4.0, "A steel-on-steel strike should physically displace the captive ball.")
+		if speed > 800.0:
+			switches += 1
+		_expect(strikes.count("buffer") == switches, "Only a full travel should close the buffer switch, exactly once per strike.")
+		_expect(sim.buffer_offset == 0.0, "The buffer spring must return the ball to its keeper pins.")
+	_expect(strikes.count("buffer_hit") >= 3, "Weak and strong shots should each produce a mechanical impact.")
 
 
 func _cradle_and_release() -> void:
@@ -116,6 +206,7 @@ func _play_complete_balls() -> void:
 	var targets := {}
 	var bumpers := {}
 	var flippers := {}
+	var rollovers := {}
 	for game in 36:
 		var sim := Sim.new()
 		var ball := sim.spawn_plunger()
@@ -125,6 +216,8 @@ func _play_complete_balls() -> void:
 				targets[id] = true
 			elif kind == "bumper":
 				bumpers[id] = true
+			elif kind == "rollover":
+				rollovers[id] = true
 			elif kind == "flipper":
 				flippers[id] = true
 		)
@@ -144,6 +237,7 @@ func _play_complete_balls() -> void:
 			if sim.balls.is_empty():
 				break
 	_expect(targets.size() == 3 and bumpers.size() == 3 and flippers.size() == 2, "Every target, bumper and flipper must be reachable from a normal plunge.")
-	for kind in ["orbit", "spinner", "spin_tick", "ramp", "rail", "sling", "drain"]:
+	_expect(rollovers.size() == 3, "Each lit rollover lane must be reachable from ordinary flipper shots.")
+	for kind in ["orbit", "spinner", "spin_tick", "ramp", "rail", "sling", "buffer_hit", "buffer", "drain"]:
 		_expect(events.has(kind), "The %s switch must be reachable in ordinary play." % kind)
 	print("36 plunger-and-flipper playthroughs: ", events)

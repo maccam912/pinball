@@ -6,10 +6,11 @@ extends Node3D
 const Layout := preload("res://scripts/table_layout.gd")
 const FIELD_ART := preload("res://art/playfield.webp")
 const BUMPER_ART := preload("res://art/bumper_badge.webp")
-const PLATE_ART := preload("res://art/makers_plate.webp")
 const ROOM_ART := preload("res://art/cabinet_reflection.webp")
 const CONTACT := preload("res://art/contact_shadow.png")
-const TRAIL_SEGMENTS := 6
+const TRAIL_SEGMENTS := 16
+const TRAIL_REACH := 111.0
+const CAMERA_DISTANCE := 2140.0
 
 var _camera := Camera3D.new()
 var _materials := {}
@@ -20,11 +21,21 @@ var _box := BoxMesh.new()
 var _plane := PlaneMesh.new()
 var _built := false
 var _bats: Array[Node3D] = []
+var _pop_heads: Array[Node3D] = []
+var _sling_gems: Array[MeshInstance3D] = []
+var _sling_arms: Array[Dictionary] = []
+var _target_heads: Array[Node3D] = []
+var _switch_wires: Array[Node3D] = []
+var _switch_lenses: Array[MeshInstance3D] = []
 var _bump_lenses: Array[MeshInstance3D] = []
 var _indicators: Array[MeshInstance3D] = []
 var _gantry_lenses: Array[MeshInstance3D] = []
 var _target_faces: Array[MeshInstance3D] = []
 var _ball_models: Array[Dictionary] = []
+var _buffer_ball := MeshInstance3D.new()
+var _buffer_spring := Node3D.new()
+var _buffer_lens: MeshInstance3D
+var _buffer_spec := Layout.buffer()
 var _spinner := Node3D.new()
 var _plunger := Node3D.new()
 var _ramp_lamp: MeshInstance3D
@@ -34,6 +45,15 @@ var _trail := MultiMesh.new()
 var _ball_mesh := SphereMesh.new()
 var _previous_size := Vector2.ZERO
 var _safe_insets := Vector2.ZERO
+var _camera_center := Vector3(280,0,500)
+var _camera_back := Vector3(0,cos(deg_to_rad(38)),sin(deg_to_rad(38)))
+var _camera_up := Vector3(0,sin(deg_to_rad(38)),-cos(deg_to_rad(38)))
+var _base_focal := 1.0
+var _base_up := 0.0
+var _tracking_offset := Vector2.ZERO
+var _tracking_zoom := 1.0
+var _screen_top := 0.0
+var _screen_bottom := 0.0
 
 
 func setup() -> void:
@@ -62,6 +82,8 @@ func setup() -> void:
 	_walls()
 	_bumpers()
 	_targets_and_inserts()
+	_crossing_switches()
+	_buffer_stop()
 	_ramp_and_return()
 	_spinner_and_shooter()
 	_flush(self)
@@ -90,9 +112,6 @@ func _make_materials() -> void:
 	_materials.field.albedo_color = Color("e5e3df")
 	_materials.field.metallic_specular = 0.19
 	_materials["badge"] = _paint(BUMPER_ART, true)
-	_materials["plate"] = _paint(PLATE_ART)
-	_materials["signal_card"] = _paint(preload("res://art/signal_card.webp"))
-	_materials["express_card"] = _paint(preload("res://art/express_card.webp"))
 	for key in ["signal_arrow","orbit_arrow","express_arrow"]:
 		var glass := _finish("ddac5c", .10, .31)
 		glass.emission_enabled = true
@@ -176,15 +195,15 @@ func _frame_camera() -> void:
 		return
 	_previous_size = size
 	var unit := minf(size.x / 540.0, size.y / 820.0)
-	# Match the 94-unit backglass and 84-unit control panel. The extra reveal
-	# covers the small cabinet shake as well as the metal frame's rounded edges.
-	var view_top := _safe_insets.x + 102.0 * unit
-	var view_bottom := maxf(view_top + 1.0, size.y - _safe_insets.y - 92.0 * unit)
-	var angle := deg_to_rad(38)
-	var distance := 2140.0
-	var backward := Vector3(0,cos(angle),sin(angle))
-	var up := Vector3(0,sin(angle),-cos(angle))
-	var center := Vector3(280,0,500)
+	# Keep the full machine on screen during attract, the plunge and the match.
+	var view_top := _safe_insets.x + 127.0 * unit
+	var view_bottom := maxf(view_top + 1.0, size.y - _safe_insets.y - 49.0 * unit)
+	_screen_top = view_top
+	_screen_bottom = view_bottom
+	var distance := CAMERA_DISTANCE
+	var backward := _camera_back
+	var up := _camera_up
+	var center := _camera_center
 	# The clock crown and the bottom of the lockdown rail lie at different
 	# perspective depths. Fit both in screen pixels, then center that projection.
 	var crown := Vector3(275,113,-5) - center
@@ -199,10 +218,65 @@ func _frame_camera() -> void:
 	var focal_x := (size.x*.5 - 6.0*unit) * (distance-near_corner.dot(backward)) / near_corner.x
 	var focal := maxf(1.0,minf(focal_x,focal_y))
 	var offset_up := ((view_top+view_bottom-size.y)/focal + crown_up/crown_depth + apron_up/apron_depth) / (1.0/crown_depth+1.0/apron_depth)
-	var aim := center + up * offset_up
-	_camera.fov = rad_to_deg(2.0*atan(middle_y/focal))
+	_base_up = offset_up
+	_base_focal = focal
 	_camera.far = 4200.0
-	_camera.look_at_from_position(aim+backward*distance, aim, Vector3.UP)
+	_apply_camera()
+
+
+func _apply_camera() -> void:
+	var aim := _camera_center + Vector3.RIGHT * _tracking_offset.x + _camera_up * (_base_up + _tracking_offset.y)
+	_camera.fov = rad_to_deg(2.0 * atan(_previous_size.y * .5 / (_base_focal * _tracking_zoom)))
+	_camera.look_at_from_position(aim + _camera_back * CAMERA_DISTANCE, aim, Vector3.UP)
+
+
+func _track_balls(balls: Array, live: bool, dt: float) -> void:
+	if dt <= 0.0 or _previous_size.y < 2.0:
+		return
+	var focus := Vector2.ZERO
+	var zoom := 1.0
+	if live and not balls.is_empty():
+		var middle := Vector2.ZERO
+		for ball in balls:
+			middle += Vector2(ball.pos)
+		middle /= balls.size()
+		var weight := 1.0 if balls.size() == 1 else .37
+		focus.x = clampf((middle.x - 280.0) * .10, -18.0, 18.0) * weight
+		# Lead a descending ball down the field. The camera only pans a fraction
+		# of ball travel so the flippers stay stable enough to time a return.
+		focus.y = lerpf(9.0, -51.0, smoothstep(100, 810, middle.y)) * weight
+		zoom = 1.0 + .11 * weight
+	var fade := 1.0 - exp(-minf(dt,.08) * 3.8)
+	var old_offset := _tracking_offset
+	var old_zoom := _tracking_zoom
+	_tracking_offset = _tracking_offset.lerp(focus,fade)
+	_tracking_zoom = lerpf(_tracking_zoom,zoom,fade)
+	if live and not balls.is_empty():
+		var f := _base_focal * _tracking_zoom
+		var half := _previous_size * .5
+		var lo := Vector2(-50,-100)
+		var hi := Vector2(50,100)
+		# Include every ball, both bat tips and a little room below the bats.
+		# Bounds use perspective depth, including height on the flyover.
+		for index in range(-2,balls.size()):
+			var pos: Vector3
+			if index < 0:
+				pos = Vector3(115 if index == -2 else 401, 0, 902)
+			else:
+				var b: Dictionary = balls[index]
+				pos = _p(b.pos,float(b.height)+Layout.BALL_RADIUS)
+			var local := pos-_camera_center
+			var depth := CAMERA_DISTANCE-local.dot(_camera_back)
+			var margin := 14.0 * minf(_previous_size.x/540.0,_previous_size.y/820.0)
+			var world_half := maxf(1.0,half.x-margin) * depth/f
+			lo.x = maxf(lo.x, local.x-world_half)
+			hi.x = minf(hi.x, local.x+world_half)
+			var vertical := local.dot(_camera_up)-_base_up
+			lo.y = maxf(lo.y,vertical+(_screen_top+margin-half.y)*depth/f)
+			hi.y = minf(hi.y,vertical+(_screen_bottom-margin-half.y)*depth/f)
+		_tracking_offset = _tracking_offset.clamp(lo.min(hi),hi.max(lo))
+	if not old_offset.is_equal_approx(_tracking_offset) or not is_equal_approx(old_zoom,_tracking_zoom):
+		_apply_camera()
 
 
 func screen_to_table(pos: Vector2) -> Vector2:
@@ -240,6 +314,19 @@ func _flush(parent: Node3D) -> void:
 	_surfaces.clear()
 
 
+# Articulated parts get their own draw surfaces. Park the unfinished static
+# geometry while building a part so the entire cabinet can still batch by ink.
+func _begin_part() -> Dictionary:
+	var cabinet_surfaces := _surfaces
+	_surfaces = {}
+	return cabinet_surfaces
+
+
+func _finish_part(part: Node3D, cabinet_surfaces: Dictionary) -> void:
+	_flush(part)
+	_surfaces = cabinet_surfaces
+
+
 func _slab(center: Vector3, size: Vector3, material: String) -> void:
 	_append(_box, material, _scaled(size.x, size.y, size.z, center))
 
@@ -252,13 +339,18 @@ func _beam(a: Vector3, b: Vector3, radius: float, material: String) -> void:
 	var diff := b - a
 	if diff.length_squared() < .001:
 		return
+	_append(_cylinder, material, _beam_pose(a,b,radius))
+
+
+func _beam_pose(a: Vector3, b: Vector3, radius: float) -> Transform3D:
+	var diff := b-a
 	var axis := diff.normalized()
 	var side := axis.cross(Vector3.UP)
 	if side.length_squared() < .001:
 		side = axis.cross(Vector3.RIGHT)
 	side = side.normalized()
 	var basis := Basis(side * radius, diff, side.cross(axis) * radius)
-	_append(_cylinder, material, Transform3D(basis, (a + b) * .5))
+	return Transform3D(basis,(a+b)*.5)
 
 
 func _bar(a: Vector3, b: Vector3, width: float, thickness: float, material: String) -> void:
@@ -299,7 +391,13 @@ func _cabinet() -> void:
 	_slab(Vector3(255,1.8,961),Vector3(206,3.0,46),"black")
 	_beam(Vector3(160,4,941),Vector3(350,4,941),1.7,"metal_dark")
 	_slab(Vector3(279,12.3,974),Vector3(548,11,45),"midnight")
-	_sheet(Vector3(279,18.1,974), 245, 38, "plate")
+	# Embossed locomotive pilot and flanking brass vanes on the lock bar.
+	for i in 8:
+		var spread := 11.0 + i*7.0
+		for side: float in [-1,1]:
+			_bar(Vector3(259+side*spread,18.5,962),Vector3(259+side*(spread+5),18.5,982),2.7,1.2,"metal_dark")
+	_disk(Vector3(259,19,973),8,2,"brass")
+	_disk(Vector3(259,20.5,973),5.5,1.3,"red")
 	for side: float in [1.0, -1.0]:
 		var px := 12.0 if side == 1 else 544.0
 		for j in 3:
@@ -314,7 +412,9 @@ func _cabinet() -> void:
 		for i in 3:
 			_beam(_p(wing[i],9),_p(wing[i+1],9),1.5,"brass")
 		var x := 45.0 if side == 0 else 456.0
-		_sheet(Vector3(x,9.1,933),69,31,"signal_card" if side == 0 else "express_card")
+		for i in 4:
+			var spread := 29.0-i*4
+			_bar(Vector3(x-spread,9.5,922+i*6),Vector3(x+spread,9.5,922+i*6),2.6,1.5,"brass")
 		for j in [-1,1]:
 			_screw(Vector2(x+j*33,933),10,1.75)
 	_signal_gantry()
@@ -371,13 +471,29 @@ func _walls() -> void:
 		var b: Vector2 = wall.b
 		var kind: String = wall.kind
 		var r: float = wall.r
-		if kind == "outer":
+		if kind == "sling":
+			# Flex the long rubber around two fixed mounting posts.
+			var va := _p(a,9)
+			var vb := _p(b,9)
+			var mid := (va+vb)*.5
+			var bands: Array[MeshInstance3D] = []
+			for seg in 2:
+				var model := MeshInstance3D.new()
+				model.mesh = _cylinder
+				model.material_override = _materials.rubber
+				model.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+				model.transform = _beam_pose(va,mid,r) if seg==0 else _beam_pose(mid,vb,r)
+				add_child(model)
+				bands.append(model)
+			var inward := Vector3(absf(b.y-a.y)*signf(255.0-mid.x),0,-absf(b.x-a.x)).normalized()
+			_sling_arms.append({"a":va,"b":vb,"bands":bands,"inward":inward,"r":r,"touch":0.0})
+		elif kind == "outer":
 			_bar(_p(a,6),_p(b,6),r*2,12,"metal_dark")
 			_beam(_p(a,12.5),_p(b,12.5),2.4,"steel")
 		elif kind == "ramp":
 			continue
 		else:
-			var is_sling := kind == "sling" or (kind == "guide" and a.y > 600)
+			var is_sling := kind == "guide" and a.y > 600
 			_beam(_p(a,9),_p(b,9),r,"rubber" if is_sling else "steel")
 			for v: Vector2 in [a,b]:
 				if !posts.has(v):
@@ -397,6 +513,9 @@ func _walls() -> void:
 			_beam(_p(points[i],17.3),_p(points[(i+1)%points.size()],17.3),1.25,"brass")
 			_screw(points[i],18,2.4)
 		var middle := (points[0]+points[1]+points[2])/3
+		var jewel_pos := middle + Vector2(-1 if left else 1, 5)
+		_disk(_p(jewel_pos,17.6),3.6,1.6,"metal_dark")
+		_sling_gems.append(_lens(jewel_pos,18.6,2.7,"eeb566"))
 		for i in 3:
 			var start := middle.lerp(points[0],.16+i*.15)
 			var finish := start + Vector2(4 if left else -4,4)
@@ -415,12 +534,18 @@ func _bumpers() -> void:
 			var angle := TAU*lug/6.0
 			var pt := at+Vector2(cos(angle),sin(angle))*(r-8)
 			_beam(_p(pt,10),_p(pt,23),2.3,"steel")
-		_disk(_p(at,23),r+1,5,"brass")
-		_disk(_p(at,26),r,2.2,"rubber")
+		var cabinet_surfaces := _begin_part()
+		var head := Node3D.new()
+		add_child(head)
+		head.position = _p(at,0)
+		_pop_heads.append(head)
+		_disk(Vector3(0,23,0),r+1,5,"brass")
+		_disk(Vector3(0,26,0),r,2.2,"rubber")
 		# The cap has its own detailed enameled medallion underneath the jewel.
-		_sheet(_p(at,27.25),r*2,r*2,"badge")
-		_disk(_p(at,27.8),r*.20,2,"brass")
-		_bump_lenses.append(_lens(at,29,r*.16,"f2ba66"))
+		_sheet(Vector3(0,27.25,0),r*2,r*2,"badge")
+		_disk(Vector3(0,27.8,0),r*.20,2,"brass")
+		_finish_part(head,cabinet_surfaces)
+		_bump_lenses.append(_lens(Vector2.ZERO,29,r*.16,"f2ba66",head))
 		var ring := TorusMesh.new()
 		ring.inner_radius = r*.87
 		ring.outer_radius = r*.99
@@ -428,14 +553,14 @@ func _bumpers() -> void:
 		ring.ring_segments = 6
 		var lamp := MeshInstance3D.new()
 		lamp.mesh = ring
-		lamp.position = _p(at,26.9)
+		lamp.position = Vector3(0,26.9,0)
 		lamp.scale.y = .65
 		lamp.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		lamp.material_override = _bump_lenses.back().material_override
-		add_child(lamp)
+		head.add_child(lamp)
 
 
-func _lens(at: Vector2, height: float, radius: float, color: String) -> MeshInstance3D:
+func _lens(at: Vector2, height: float, radius: float, color: String, parent: Node3D = null) -> MeshInstance3D:
 	var model := MeshInstance3D.new()
 	model.mesh = _sphere
 	model.position = _p(at,height)
@@ -446,7 +571,7 @@ func _lens(at: Vector2, height: float, radius: float, color: String) -> MeshInst
 	material.emission_energy_multiplier = .18
 	model.material_override = material
 	model.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-	add_child(model)
+	(parent if parent != null else self).add_child(model)
 	return model
 
 
@@ -461,8 +586,16 @@ func _targets_and_inserts() -> void:
 		var key := "switch_%d" % int(t.id)
 		_materials[key] = _finish("70362b", .05, .32)
 		_materials[key].emission_enabled = true
-		_bar(_p(a+normal*2,13),_p(b+normal*2,13),7.5,16,key)
-		_target_faces.append(_lens(middle+normal*2,21,5.0,"fabb6b"))
+		var cabinet_surfaces := _begin_part()
+		var socket := Node3D.new()
+		socket.position = _p(middle,0)
+		add_child(socket)
+		var head := Node3D.new()
+		socket.add_child(head)
+		_target_heads.append(head)
+		_bar(_p(a-middle+normal*2,13),_p(b-middle+normal*2,13),7.5,16,key)
+		_finish_part(head,cabinet_surfaces)
+		_target_faces.append(_lens(normal*2,21,5.0,"fabb6b",head))
 		var i: int = t.id
 		var p := Vector2(225+i*31,786 if i==1 else 782)
 		_disk(_p(p,1.15),8.2,1.35,"brass")
@@ -482,6 +615,71 @@ func _targets_and_inserts() -> void:
 	_ramp_lamp = _lens(Vector2(345,573),2.6,6.3,"ffb65e")
 	_disk(Vector3(256,1.5,832),6.5,2,"brass")
 	_save_lamp = _lens(Vector2(256,832),2.7,5.0,"65cbb3")
+
+
+func _crossing_switches() -> void:
+	for lane in Layout.rollovers():
+		var at: Vector2 = lane.pos
+		var x_length := Vector2(lane.a).distance_to(lane.b)*.35
+		# Each pair of polished wire ends sits in real slots in the playfield.
+		for sign_x: float in [-1,1]:
+			var slot := at+Vector2(sign_x*x_length,0)
+			_slab(_p(slot,.38),Vector3(3.4,.7,6.4),"black")
+		var cabinet_surfaces := _begin_part()
+		var wire := Node3D.new()
+		wire.position = _p(at,0)
+		add_child(wire)
+		_switch_wires.append(wire)
+		var shape := PackedVector3Array([Vector3(-x_length,0.5,0),Vector3(-x_length+2.4,3.3,.9),Vector3(-x_length+4.8,4.1,2),Vector3(x_length-4.8,4.1,2),Vector3(x_length-2.4,3.3,.9),Vector3(x_length,.5,0)])
+		for i in range(1,shape.size()):
+			_beam(shape[i-1],shape[i],1.08,"steel")
+		_finish_part(wire,cabinet_surfaces)
+		var face := at + Vector2(0,-13)
+		_disk(_p(face,.9),8.6,1.3,"brass")
+		_disk(_p(face,1.65),7.4,.9,"black")
+		var lens := _lens(face,2.05,6.4,"62e7ab")
+		lens.scale.z *= 1.13
+		_switch_lenses.append(lens)
+
+
+func _buffer_stop() -> void:
+	var home: Vector2 = _buffer_spec.home
+	var axis: Vector2 = _buffer_spec.axis
+	var side := axis.orthogonal()
+	var r: float = _buffer_spec.r
+	var distance: float = _buffer_spec.travel
+	var end: Vector2 = _buffer_spec.end
+	# A dark open-backed railway buffer keeps its captive ball visually separate
+	# from the silver game balls. The two hood rods leave its face exposed.
+	_bar(_p(home-axis*2,.8),_p(end+axis*(r+6),.8),r*2.5,1.8,"black")
+	for sign_v: float in [-1,1]:
+		var shift := sign_v*side*(r+3.5)
+		_beam(_p(home+shift,4),_p(end+shift,4),2.2,"steel")
+		_beam(_p(home+axis*8+shift,3),_p(home+axis*15+shift,18.5),1.6,"brass")
+		_beam(_p(home+axis*15+shift,18.5),_p(end+axis*3+shift,18.5),1.6,"brass")
+		_beam(_p(end+axis*3+shift,18.5),_p(end+axis*8+shift,3),1.6,"brass")
+	_bar(_p(end-side*14+axis*(r+5),9),_p(end+side*14+axis*(r+5),9),6,16,"red")
+	_beam(_p(end-side*14+axis*(r+6),17.5),_p(end+side*14+axis*(r+6),17.5),1.6,"cream")
+	_buffer_lens = _lens(end+axis*(r+5),19,4.6,"e6874c")
+	var rig := Node3D.new()
+	rig.position = _p(home,r+1)
+	rig.rotation.y = atan2(axis.x,axis.y)
+	add_child(rig)
+	rig.add_child(_buffer_ball)
+	_buffer_ball.mesh = _sphere
+	_buffer_ball.scale = Vector3.ONE*r
+	_buffer_ball.material_override = _finish("d4ac72",.78,.19)
+	_buffer_ball.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	rig.add_child(_buffer_spring)
+	var parked := _begin_part()
+	var previous := Vector3(3.4,0,0)
+	for i in range(1,65):
+		var angle := i*TAU/8.0
+		var point := Vector3(3.4*cos(angle),3.4*sin(angle),(distance+5.0)*i/64.0)
+		_beam(previous,point,.87,"steel")
+		previous = point
+	_finish_part(_buffer_spring,parked)
+	_buffer_spring.position.z = r
 
 
 func _shot_arrow(at: Vector2, direction: Vector2, ink: String) -> void:
@@ -571,18 +769,19 @@ func _spinner_and_shooter() -> void:
 	_beam(_p(a,20),_p(b,20),1.6,"steel")
 	_spinner.position = _p((a+b)*.5,20)
 	add_child(_spinner)
-	_flush(self)
+	var cabinet_surfaces := _begin_part()
 	_slab(Vector3.ZERO,Vector3(38,3,17),"red")
 	for offset: float in [-9,0,9]:
 		_bar(Vector3(offset-4,1.65,5.5),Vector3(offset+4,1.65,-5.5),2.4,.6,"cream")
-	_flush(_spinner)
+	_finish_part(_spinner,cabinet_surfaces)
 	var p := Layout.PLUNGER_POS
 	_plunger.position = _p(p,8)
 	add_child(_plunger)
+	cabinet_surfaces = _begin_part()
 	_beam(Vector3(0,0,11),Vector3(0,0,67),3.0,"steel")
 	_beam(Vector3(0,0,8),Vector3(0,0,14),7,"black")
 	_beam(Vector3(0,0,13),Vector3(0,0,17),5,"brass")
-	_flush(_plunger)
+	_finish_part(_plunger,cabinet_surfaces)
 	# Visible return spring around the launch rod.
 	var prev := Vector3.ZERO
 	for i in range(81):
@@ -665,7 +864,7 @@ func _new_ball() -> Dictionary:
 	return {"body":ball,"shadow":shadow}
 
 
-func sync(sim, game_info: Dictionary, _dt: float) -> void:
+func sync(sim, game_info: Dictionary, dt: float) -> void:
 	if !_built:
 		return
 	_frame_camera()
@@ -676,6 +875,7 @@ func sync(sim, game_info: Dictionary, _dt: float) -> void:
 		_bats[i].position = _p(a,0)
 		_bats[i].rotation.y = -(b-a).angle()
 	var balls: Array = sim.balls
+	_track_balls(balls, game_info.get("state","attract") in ["live","tilt"],dt)
 	while _ball_models.size() < balls.size():
 		_ball_models.append(_new_ball())
 	var trail_count := 0
@@ -703,16 +903,44 @@ func sync(sim, game_info: Dictionary, _dt: float) -> void:
 	var t: float = game_info.get("time",0.0)
 	var mask: int = game_info.get("targets",0)
 	var lamps: Dictionary = game_info.get("lamps",{})
+	var compressed: float = sim.buffer_offset
+	_buffer_ball.position.z = compressed
+	_buffer_spring.position.z = float(_buffer_spec.r) + compressed
+	_buffer_spring.scale.z = 1.0 - compressed / (float(_buffer_spec.travel)+5.0)
+	_lamp(_buffer_lens,float(lamps.get("buffer_0",0.0))>0.0,"fff292","924f2f")
 	var attract := state in ["attract","over","match"]
 	for i in _indicators.size():
 		var lit := bool(mask & (1<<i)) or (attract and posmod(floori(t*2),3)==i)
 		_lamp(_indicators[i],lit,"79f2c5","1d5651")
-		var struck := lit or float(lamps.get("target_%s"%i,0.0))>0
+		var strike := _coil_stroke(lamps.get("target_%s"%i,0.0))
+		_target_heads[i].rotation.x = -.28*strike
+		var struck := lit or strike>0
 		_lamp(_target_faces[i],struck,"ffc18c","a4523a")
 		_color_lamp(_materials["switch_%d"%i],struck,"ff6841","78382c")
 	for i in _bump_lenses.size():
-		var hit := float(lamps.get("bumper_%s"%i,0.0)) > 0
+		var pulse: float = lamps.get("bumper_%s"%i,0.0)
+		_pop_heads[i].position.y = -6.8*_coil_stroke(pulse)
+		var hit := pulse > 0
 		_lamp(_bump_lenses[i], hit or (attract and posmod(floori(t*2),3)==i),"fff3ac","d88948")
+	for i in _sling_arms.size():
+		var remaining: float = lamps.get("sling_%d"%i,0.0)
+		var travel := _coil_stroke(remaining)*7.5
+		var arm: Dictionary = _sling_arms[i]
+		if not is_equal_approx(travel,arm.touch):
+			arm.touch = travel
+			var mid: Vector3 = (arm.a+arm.b)*.5 + arm.inward*travel
+			arm.bands[0].transform = _beam_pose(arm.a,mid,arm.r)
+			arm.bands[1].transform = _beam_pose(mid,arm.b,arm.r)
+		_lamp(_sling_gems[i],remaining>0,"fff0af","9b5430")
+	var crossing_mask: int = game_info.get("rollover_mask",0)
+	var sweep: float = lamps.get("rollover_bank",0.0)
+	for i in _switch_lenses.size():
+		var remaining: float = lamps.get("rollover_%d"%i,0.0)
+		_switch_wires[i].scale.y = 1.0-.77*_coil_stroke(remaining)
+		var chase := attract and posmod(floori(t*3.5),3)==i
+		var bank_flashing := sweep>0 and posmod(floori((.85-sweep)*10)-i,3)!=0
+		var lit := bool(crossing_mask & (1<<i)) or remaining>0 or bank_flashing or chase
+		_lamp(_switch_lenses[i],lit,"a5ffb6","306251")
 	var gantry_colors := ["ff6f4d","ffd26c","7effc1"]
 	var gantry_dim := ["8e392c","916d38","285e4d"]
 	for i in _gantry_lenses.size():
@@ -720,7 +948,9 @@ func sync(sim, game_info: Dictionary, _dt: float) -> void:
 		_lamp(_gantry_lenses[i],route_on,gantry_colors[i],gantry_dim[i])
 	var express := mask == 7 or bool(game_info.get("multiball",false))
 	_lamp(_ramp_lamp,(express and sin(t*10)>-.4) or (attract and sin(t*3)>0),"fff27b","92512c")
-	_lamp(_save_lamp, bool(game_info.get("ball_save",false)),"a1ffcb","28675d")
+	var save_left: float = game_info.get("save_left",0.0)
+	var save_on: bool = game_info.get("ball_save",false)
+	_lamp(_save_lamp,save_on and (save_left > 3.0 or sin(t*12.0) > -.2),"abffcc","28675d")
 	_color_lamp(_materials.signal_arrow,mask!=7 and (not attract or sin(t*2.5)>0),"ff8964","a84832")
 	_color_lamp(_materials.orbit_arrow,attract or float(lamps.get("spinner_0",0))>0,"82eed0","4a9a8b")
 	_color_lamp(_materials.express_arrow,express and sin(t*11)>-.4 or attract and sin(t*3)>0,"fff1aa","a27d48")
@@ -729,7 +959,7 @@ func sync(sim, game_info: Dictionary, _dt: float) -> void:
 func _draw_trail(ball: Dictionary, start: int) -> int:
 	var points: Array = ball.trail
 	var previous: Vector2 = ball.pos
-	var remaining := 57.0
+	var remaining := TRAIL_REACH
 	var slot := start
 	for n in mini(points.size(),TRAIL_SEGMENTS):
 		var point: Vector2 = points[points.size()-1-n]
@@ -741,18 +971,30 @@ func _draw_trail(ball: Dictionary, start: int) -> int:
 			break
 		var length_used := minf(remaining,run)
 		var dir := delta/run
-		var width := 2.0 + 4.2*remaining/57.0
+		var fraction := remaining/TRAIL_REACH
+		var width := 1.2+5.0*fraction
 		var midpoint := previous + dir*length_used*.5
 		var z := Vector3(dir.x,0,dir.y)
 		var basis := Basis(Vector3.UP.cross(z)*width,Vector3.UP,z*(length_used+.15))
 		_trail.set_instance_transform(slot,Transform3D(basis,_p(midpoint,2.0 + float(ball.height))))
-		_trail.set_instance_color(slot,Color(.55,.93,.92,.54*remaining/57.0))
+		_trail.set_instance_color(slot,Color(.49,.94,.87,.48*fraction*(1.0-float(n)/(TRAIL_SEGMENTS+2))))
 		slot += 1
 		remaining -= length_used
 		if remaining < .5:
 			break
 		previous = point
 	return slot
+
+
+func _coil_stroke(remaining: float) -> float:
+	if remaining <= 0.0:
+		return 0.0
+	# A snap, then an elastic return. A repeated pop recocks the same assembly.
+	var elapsed := maxf(0.0,.22-remaining)
+	if elapsed < .024:
+		return lerpf(.52,1.0,elapsed/.024)
+	var release := elapsed-.024
+	return exp(-release*26.0)*cos(release*43.0)
 
 
 func _lamp(node: MeshInstance3D, on: bool, bright: String, dim: String) -> void:

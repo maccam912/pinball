@@ -8,6 +8,12 @@ const SOUNDS := {
 	"flip_down_l": preload("res://audio/flip_down_l.wav"),
 	"flip_down_r": preload("res://audio/flip_down_r.wav"),
 	"flipper": preload("res://audio/flipper.wav"),
+	"rollover": preload("res://audio/rollover.wav"),
+	"switch_bank": preload("res://audio/switch_bank.wav"),
+	"match_tick": preload("res://audio/match_tick.wav"),
+	"buffer_hit": preload("res://audio/flipper.wav"),
+	"buffer": preload("res://audio/buffer.wav"),
+	"match_stop": preload("res://audio/match_stop.wav"),
 	"bumper": preload("res://audio/bumper.wav"),
 	"sling": preload("res://audio/sling.wav"),
 	"wall": preload("res://audio/wall.wav"),
@@ -35,13 +41,13 @@ const ROLL: AudioStreamWAV = preload("res://audio/rolling.wav")
 const VOLUME_DB := {
 	"wall": -15., "flipper": -12., "flip_down_l": -11., "flip_down_r": -11.,
 	"flip_up_l": -5.5, "flip_up_r": -5.5, "spinner": -10., "lock": -9.,
-	"rail": -10., "orbit": -9., "bumper": -4.5, "replay": -2., "nudge": -8.,
+	"rail": -10., "orbit": -9., "match_tick": -11., "buffer_hit": -8.0, "buffer": -4.5, "match_stop": -6., "rollover": -10., "switch_bank": -6., "bumper": -3., "replay": -2., "nudge": -8.,
 	"ramp": -8., "drain": -7., "sling": -7., "target": -8., "tilt_warning": -10.,
 }
 const QUIET_MS := {"wall": 56, "flipper": 43, "spinner": 58, "rail": 65, "sling": 30, "bumper": 22}
-const HAPTIC_MS := {"flip_up": 9, "bumper": 13, "sling": 9, "nudge": 19, "replay": 38, "tilt": 44, "plunge": 16}
-const HAPTIC_AMPLITUDE := {"flip_up": .20, "bumper": .30, "sling": .15, "nudge": .31, "replay": .68, "tilt": .47, "plunge": .24}
-const CALLS := ["multiball", "ball_save", "jackpot", "lock", "start", "match", "replay", "tilt", "tilt_warning", "whistle"]
+const HAPTIC_MS := {"flip_up": 10, "bumper": 23, "sling": 14, "rollover": 7, "switch_bank": 20, "buffer": 24, "nudge": 19, "replay": 38, "tilt": 44, "plunge": 16}
+const HAPTIC_AMPLITUDE := {"flip_up": .27, "bumper": .58, "sling": .31, "rollover": .15, "switch_bank": .34, "buffer": .53, "nudge": .31, "replay": .68, "tilt": .47, "plunge": .24}
+const CALLS := ["multiball", "ball_save", "switch_bank", "jackpot", "lock", "start", "match", "replay", "tilt", "tilt_warning", "whistle"]
 const VOICES := 14
 const CENTER_BUS := &"Dispatch Cabinet"
 const LEFT_BUS := &"Dispatch Left"
@@ -154,6 +160,8 @@ func play_event(kind: String, strength: float = 1.0, pan: float = 0.0) -> void:
 	voice.bus = _bus_for(pan)
 	voice.volume_db = float(VOLUME_DB.get(cue, -6.5)) + linear_to_db(lerpf(.18, 1., clampf(strength, 0., 1.)))
 	voice.pitch_scale = 1.0 if priority == 2 else _rng.randf_range(.96, 1.035)
+	if cue == "bumper" or cue == "rollover":
+		voice.pitch_scale *= 1.0 + 0.16 * pan
 	voice.play()
 
 

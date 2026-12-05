@@ -9,7 +9,9 @@ const Sim = preload("res://scripts/table_sim.gd")
 const STEP := 1.0 / 240.0
 const SKILL_MIN := 0.76
 const SKILL_MAX := 0.84
-const SAVE_WINDOW := 10.0
+const SAVE_WINDOW := 12.0
+const EARNED_SAVE_WINDOW := 8.0
+const MATCH_STEPS := 20
 const BALLS_PER_GAME := 3
 
 var sim := Sim.new()
@@ -22,6 +24,11 @@ var targets := 0
 var spinner_ticks := 0
 var bonus := 0
 var last_bonus := 0
+var rollover_mask := 0
+var bonus_multiplier := 1
+var auto_serving := false
+var _save_waits_for_exit := false
+var match_reveal_age := 0.0
 var match_number := 0
 var match_won := false
 var multiball := false
@@ -40,7 +47,7 @@ var _accumulator := 0.0
 var _saved_launch := false
 var _extra_eject := 0.0
 var _nudges: Array[float] = []
-var _match_final := 0
+var _match_steps_left := 0
 var _match_clock := 0.0
 var new_record := false
 var _skill_window := 0.0
@@ -67,6 +74,17 @@ func start_game() -> void:
 	new_record = false
 	_serve(false)
 
+func flip_lane(direction: int) -> void:
+	if state != "live" or paused:
+		return
+	if direction > 0:
+		rollover_mask = ((rollover_mask << 1) | (rollover_mask >> 2)) & 7
+	else:
+		rollover_mask = (rollover_mask >> 1) | ((rollover_mask & 1) << 2)
+
+func ball_save_lit() -> bool:
+	return save_left > 0.0 or (state == "ready" and not _saved_launch)
+
 func _serve(saved: bool) -> void:
 	sim.clear_balls()
 	sim.spawn_plunger()
@@ -74,16 +92,21 @@ func _serve(saved: bool) -> void:
 	charge = 0.0
 	charging = false
 	_saved_launch = saved
+	auto_serving = saved
+	state_timer = 1.05 if saved else 0.0
+	_save_waits_for_exit = false
 	_extra_eject = 0.0
 	multiball = false
 	save_left = 0.0
 	_nudges.clear()
 	if not saved:
+		rollover_mask = 0
+		bonus_multiplier = 1
 		bonus = 0
 		message_left = 0.0
 
 func pull() -> void:
-	if state == "ready" and not paused:
+	if state == "ready" and not paused and not auto_serving:
 		charging = true
 
 func release_plunger() -> void:
@@ -92,12 +115,17 @@ func release_plunger() -> void:
 	charging = false
 	if paused or state != "ready":
 		return
+	var power := 0.70 if charge < 0.10 else charge
+	_launch_ball(power)
+
+func _launch_ball(power: float) -> void:
+	auto_serving = false
 	state = "live"
 	save_left = 0.0 if _saved_launch else SAVE_WINDOW
-	var power := 0.70 if charge < 0.10 else charge
-	_skill_window = 3.0 if power >= SKILL_MIN and power <= SKILL_MAX else 0.0
-	sim.launch(power)
+	_save_waits_for_exit = save_left > 0.0
+	_skill_window = 3.0 if not _saved_launch and power >= SKILL_MIN and power <= SKILL_MAX else 0.0
 	charge = 0.0
+	sim.launch(power)
 
 func nudge(direction: Vector2) -> void:
 	if paused or state != "live":
@@ -133,13 +161,18 @@ func advance(delta: float, left: bool, right: bool) -> void:
 	var dt := minf(delta, 0.08)
 	time += dt
 	message_left = maxf(0.0, message_left - dt)
-	save_left = maxf(0.0, save_left - dt)
+	if not _save_waits_for_exit:
+		save_left = maxf(0.0, save_left - dt)
 	_skill_window = maxf(0.0, _skill_window - dt)
 	if not lamps.is_empty():
 		for key in lamps.keys():
 			lamps[key] -= dt
 			if lamps[key] <= 0.0:
 				lamps.erase(key)
+	if auto_serving:
+		state_timer -= dt
+		if state_timer <= 0.0:
+			_launch_ball(0.72)
 	if charging:
 		charge = minf(1.0, charge + dt / 0.9)
 	if _extra_eject > 0.0:
@@ -171,27 +204,41 @@ func advance(delta: float, left: bool, right: bool) -> void:
 				else:
 					_start_match()
 		"match":
-			state_timer -= dt
 			_match_clock -= dt
 			if _match_clock <= 0.0:
 				match_number = (match_number + 10) % 100
-				_match_clock = lerpf(0.05, 0.32, 1.0 - clampf(state_timer / 2.2, 0.0, 1.0))
-			if state_timer <= 0.0:
-				_finish_match()
+				_match_steps_left -= 1
+				if _match_steps_left == 0:
+					_finish_match()
+				else:
+					var travel := 1.0 - float(_match_steps_left) / MATCH_STEPS
+					_match_clock += 0.065 + 0.40 * pow(travel, 3)
+					sound.emit("match_tick", 0.5 + travel * 0.35, 0.0)
+		"over":
+			match_reveal_age += dt
 
 func _hit(kind: String, id: int, strength: float) -> void:
 	if state not in ["live", "tilt"]:
 		return
+	if kind == "shooter_exit":
+		_save_waits_for_exit = false
+		return
 	var pan := -0.6 if kind in ["target", "spinner"] else (0.65 if kind in ["ramp", "rail", "plunge"] else 0.0)
 	if kind in ["sling", "flipper"]:
 		pan = -0.7 if id == 0 else 0.7
+	if kind == "bumper":
+		pan = [-0.78, 0.10, -0.30][clampi(id, 0, 2)]
+	elif kind in ["buffer", "buffer_hit"]:
+		pan = -0.55
+	elif kind == "rollover":
+		pan = [-0.60, -0.34, -0.10][clampi(id, 0, 2)]
 	if kind != "spin_tick":
 		sound.emit(kind, maxf(strength, 0.22), pan)
 	if kind == "drain":
 		if sim.balls.is_empty() and _extra_eject <= 0.0:
 			if save_left > 0.0 and state == "live":
 				_serve(true)
-				flash("BALL SAVED  /  RELAUNCH", 3.0)
+				flash("BALL SAVED", 2.8)
 				sound.emit("ball_save", 1.0, 0.0)
 			else:
 				_finish_ball()
@@ -201,10 +248,18 @@ func _hit(kind: String, id: int, strength: float) -> void:
 		return
 	if state == "tilt":
 		return
-	if kind in ["target", "bumper", "sling", "spinner", "ramp", "rail", "orbit"]:
+	if kind in ["target", "bumper", "sling", "spinner", "ramp", "rail", "orbit", "rollover", "flipper", "buffer"]:
 		lamps["%s_%d" % [kind, id]] = 0.22
 	match kind:
+		"buffer":
+			score += 750
+			bonus += 250
+			flash("BUFFER STOP  +750", 1.2)
+		"rollover":
+			_rollover(id)
 		"bumper":
+			if strength > 0.78:
+				shaker.emit(Vector2(pan, -0.45) * 0.18)
 			score += 120
 			bonus += 10
 		"sling":
@@ -254,6 +309,23 @@ func _hit(kind: String, id: int, strength: float) -> void:
 				flash("FLYOVER  +1,200")
 			bonus += 150
 
+func _rollover(id: int) -> void:
+	if id < 0 or id > 2:
+		return
+	if rollover_mask & (1 << id):
+		score += 50
+		return
+	rollover_mask |= 1 << id
+	score += 250
+	bonus += 100
+	if rollover_mask == 7:
+		rollover_mask = 0
+		bonus_multiplier = mini(5, bonus_multiplier + 1)
+		save_left = maxf(save_left, EARNED_SAVE_WINDOW)
+		lamps["rollover_bank"] = 0.85
+		flash("%dX BONUS  /  SAVE LIT" % bonus_multiplier, 2.5)
+		sound.emit("switch_bank", 0.9, -0.2)
+
 func _light_target(id: int) -> void:
 	if multiball or targets & (1 << id):
 		return
@@ -267,8 +339,8 @@ func _light_target(id: int) -> void:
 
 func _finish_ball() -> void:
 	state = "bonus"
-	last_bonus = bonus
-	score += bonus
+	last_bonus = bonus * bonus_multiplier
+	score += last_bonus
 	state_timer = 1.8
 	bonus = 0
 	message_left = 0.0
@@ -276,10 +348,12 @@ func _finish_ball() -> void:
 
 func _start_match() -> void:
 	state = "match"
-	state_timer = 2.2
-	_match_clock = 0.0
-	match_number = 0
-	_match_final = rng.randi_range(0, 9) * 10
+	_match_clock = 0.38
+	_match_steps_left = MATCH_STEPS
+	match_reveal_age = 0.0
+	# Start the reel a known number of detents away from the random result.
+	var result := rng.randi_range(0, 9) * 10
+	match_number = posmod(result - 10 * MATCH_STEPS, 100)
 	sound.emit("match", 0.8, 0.0)
 	if score > best:
 		best = score
@@ -288,7 +362,7 @@ func _start_match() -> void:
 
 func _finish_match() -> void:
 	state = "over"
-	match_number = _match_final
+	sound.emit("match_stop", 0.9, 0.0)
 	match_won = score % 100 == match_number
 	if match_won:
 		credits += 1

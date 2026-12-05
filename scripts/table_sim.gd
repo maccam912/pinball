@@ -17,10 +17,12 @@ const BAT_BASE := 10.0
 const BAT_TIP := 6.5
 const CELL_SIZE := 96.0
 const TRAIL_INTERVAL := 1.0 / 72.0
-const TRAIL_LENGTH := 9
+const TRAIL_LENGTH := 16
 
 var balls: Array = []
 var time := 0.0
+var buffer_offset := 0.0
+var buffer_velocity := 0.0
 var spinner_angle := 0.0
 var spinner_speed := 0.0
 var _spin_travel := 0.0
@@ -29,6 +31,9 @@ var _bats: Array = []
 var _angle := PackedFloat64Array([REST_ANGLE, REST_ANGLE])
 var _bat_speed := PackedFloat64Array([0.0, 0.0])
 var _cells: Dictionary = {}
+var _rollovers := Layout.rollovers()
+var _buffer := Layout.buffer()
+var _buffer_armed := true
 var _ramp := Layout.ramp_path()
 var _rail := Layout.rail_path()
 var _ramp_lengths := PackedFloat32Array()
@@ -70,6 +75,7 @@ func launch(power: float) -> bool:
 		ball.state = "free"
 		ball.vel = Vector2(0, -lerpf(540.0, 1540.0, charge))
 		ball.orbit_entry = 1
+		ball.leaving_shooter = true
 		hit.emit("plunge", 0, charge)
 		return true
 	return false
@@ -84,6 +90,9 @@ func spawn_multiball() -> Dictionary:
 
 func clear_balls() -> void:
 	balls.clear()
+	buffer_offset = 0.0
+	buffer_velocity = 0.0
+	_buffer_armed = true
 
 
 func nudge(direction: Vector2) -> void:
@@ -106,6 +115,7 @@ func advance(dt: float, left: bool, right: bool) -> void:
 	var step := dt / pieces
 	for piece in pieces:
 		time += step
+		_update_buffer(step)
 		_update_bats(step, left, right)
 		spinner_angle = fposmod(spinner_angle + spinner_speed * step, TAU)
 		_spin_travel += absf(spinner_speed) * step
@@ -137,7 +147,7 @@ func advance(dt: float, left: bool, right: bool) -> void:
 func _new_ball(pos: Vector2, vel: Vector2, state: String) -> Dictionary:
 	var ball := {
 		"id": _next_id, "pos": pos, "vel": vel, "state": state,
-		"height": 0.0, "trail": [], "trail_clock": 0.0, "spin": 0.0,
+		"leaving_shooter": false, "height": 0.0, "trail": [], "trail_clock": 0.0, "spin": 0.0,
 		"switch_times": {}, "orbit_entry": -1, "orbit_top": false,
 		"distance": 0.0, "track_speed": 0.0, "ramp_offset": 0.0,
 		"jump_t": 0.0, "jump_duration": 0.0
@@ -169,6 +179,9 @@ func _move_on_floor(ball: Dictionary, dt: float) -> void:
 	var segments: Array = _cells.get(_cell(ball.pos), [])
 	for segment in segments:
 		_floor_contact(ball, segment)
+	# Only balls near the cage need the moving steel-on-steel contact.
+	if absf(ball.pos.x - _buffer.home.x) < 76.0 and absf(ball.pos.y - _buffer.home.y) < 84.0:
+		_buffer_contact(ball)
 	for side in 2:
 		if absf(ball.pos.y - Layout.LEFT_PIVOT.y) < 80.0:
 			_bat_contact(ball, side)
@@ -176,9 +189,54 @@ func _move_on_floor(ball: Dictionary, dt: float) -> void:
 		ball.pos = Layout.PLUNGER_POS
 		ball.vel = Vector2.ZERO
 		ball.state = "plunger"
+		ball.leaving_shooter = false
 		ball.trail.clear()
 		return
 	_switches(ball, old)
+
+
+func _update_buffer(dt: float) -> void:
+	if buffer_offset == 0.0 and buffer_velocity == 0.0:
+		return
+	# The captive ball rides uphill into the switch. Its return spring and
+	# rolling losses bring it gently back to the keeper pins between shots.
+	var acceleration: float = GRAVITY * _buffer.axis.y - 9.0 * buffer_offset - 2.4 * buffer_velocity
+	buffer_velocity += acceleration * dt
+	buffer_offset += buffer_velocity * dt
+	if buffer_offset >= _buffer.travel:
+		if _buffer_armed:
+			_events.append(["buffer", 0, clampf(buffer_velocity / 750.0, 0.42, 1.0)])
+			_buffer_armed = false
+		buffer_offset = _buffer.travel
+		buffer_velocity *= -0.22
+	elif buffer_offset <= 0.0:
+		buffer_offset = 0.0
+		buffer_velocity = 0.0
+	if buffer_offset < _buffer.travel * 0.50:
+		_buffer_armed = true
+
+
+func _buffer_contact(ball: Dictionary) -> void:
+	var center: Vector2 = _buffer.home + _buffer.axis * buffer_offset
+	var gap: Vector2 = ball.pos - center
+	var diameter: float = RADIUS + _buffer.r
+	var squared := gap.length_squared()
+	if squared >= diameter * diameter:
+		return
+	var normal := gap.normalized() if squared > 0.000001 else -Vector2(_buffer.axis)
+	ball.pos += normal * (diameter - sqrt(squared) + 0.005)
+	var relative: Vector2 = ball.vel - _buffer.axis * buffer_velocity
+	var closing := -relative.dot(normal)
+	if closing <= 0.0:
+		return
+	# Equal steel masses exchange momentum along the impact normal. The guide
+	# reacts the sideways component of the captive ball's impulse.
+	var projection: float = normal.dot(_buffer.axis)
+	var impulse := closing * 1.79 / (1.0 + projection * projection)
+	ball.vel += normal * impulse
+	buffer_velocity -= impulse * projection
+	if closing > 80.0 and _switch_ready(ball, 90, 0.12):
+		_events.append(["buffer_hit", 0, clampf(closing / 850.0, 0.18, 1.0)])
 
 
 func _floor_contact(ball: Dictionary, segment: Dictionary) -> void:
@@ -207,8 +265,8 @@ func _floor_contact(ball: Dictionary, segment: Dictionary) -> void:
 	match segment.kind:
 		"bumper":
 			if _switch_ready(ball, 10 + int(segment.id), 0.065):
-				impulse = incoming + maxf(505.0, incoming * 0.76 + 210.0)
-				_events.append(["bumper", segment.id, clampf(impulse / 970.0, 0.3, 1.0)])
+				impulse = incoming + clampf(incoming * 0.74 + 430.0, 755.0, 1250.0)
+				_events.append(["bumper", segment.id, clampf(impulse / 1240.0, 0.3, 1.0)])
 		"sling":
 			if incoming > 27.0 and _switch_ready(ball, 20 + int(segment.id), 0.11):
 				impulse = incoming + maxf(320.0, incoming * 0.66 + 160.0)
@@ -262,6 +320,19 @@ func _contact_friction(ball: Dictionary, normal: Vector2, relative: Vector2, imp
 func _switches(ball: Dictionary, old: Vector2) -> void:
 	var pos: Vector2 = ball.pos
 	var vel: Vector2 = ball.vel
+	if ball.leaving_shooter and pos.x > Layout.SHOOTER_GATE_A.x:
+		var gate := Layout.SHOOTER_GATE_B - Layout.SHOOTER_GATE_A
+		if gate.cross(old - Layout.SHOOTER_GATE_A) > 0.0 and gate.cross(pos - Layout.SHOOTER_GATE_A) <= 0.0:
+			ball.leaving_shooter = false
+			_events.append(["shooter_exit", 0, 1.0])
+	# A floor switch closes as the ball center passes the wire in either
+	# direction. Interpolate the crossing so diagonal shots near an edge count.
+	var switch_y: float = _rollovers[0].pos.y
+	if (old.y < switch_y and pos.y >= switch_y) or (old.y > switch_y and pos.y <= switch_y):
+		var x := lerpf(old.x, pos.x, inverse_lerp(old.y, pos.y, switch_y))
+		for lane in _rollovers:
+			if x >= lane.a.x and x <= lane.b.x and _switch_ready(ball, 80 + int(lane.id), 0.16):
+				_events.append(["rollover", lane.id, clampf(absf(vel.y) / 650.0, 0.28, 1.0)])
 	if (old.y - 367.0) * (pos.y - 367.0) <= 0.0 and absf(vel.y) > 25.0:
 		if pos.x >= 24.0 and pos.x <= 84.0 and _switch_ready(ball, 60, 0.10):
 			spinner_speed = signf(vel.y) * clampf(absf(vel.y) * 0.057, 8.0, 56.0)

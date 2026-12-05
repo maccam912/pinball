@@ -2,16 +2,16 @@
 
 importer="texture"
 type="CompressedTexture2D"
-uid="uid://c8adpaaadhmbo"
-path="res://.godot/imported/signal_card.webp-a8616b9e04ee556887cd26eb3627c89a.ctex"
+uid="uid://tngt6fvxrkq6"
+path="res://.godot/imported/matrix_type.svg-439c24145556946e3fc08191fb61026a.ctex"
 metadata={
 "vram_texture": false
 }
 
 [deps]
 
-source_file="res://art/signal_card.webp"
-dest_files=["res://.godot/imported/signal_card.webp-a8616b9e04ee556887cd26eb3627c89a.ctex"]
+source_file="res://art/backglass/matrix_type.svg"
+dest_files=["res://.godot/imported/matrix_type.svg-439c24145556946e3fc08191fb61026a.ctex"]
 
 [params]
 
@@ -38,3 +38,6 @@ process/hdr_as_srgb=false
 process/hdr_clamp_exposure=false
 process/size_limit=0
 detect_3d/compress_to=1
+svg/scale=1.0
+editor/scale_with_editor_scale=false
+editor/convert_colors_with_editor_theme=false
